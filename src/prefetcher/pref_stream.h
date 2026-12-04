@@ -80,6 +80,8 @@ typedef struct Pref_Stream_struct {
   uns num_tosend;
   uns num_tosend_vals[10];
 
+  uns feedback_good_windows;  // Lab 3: saturating two-window growth hysteresis
+
   HWP_Type type;
 
 } Pref_Stream;

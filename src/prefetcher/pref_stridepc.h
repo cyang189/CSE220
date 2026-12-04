@@ -48,6 +48,7 @@ typedef struct StridePC_Table_Entry_Struct {
 typedef struct Pref_StridePC_Struct {
   HWP_Info* hwp_info;
   StridePC_Table_Entry* stride_table;
+  struct Hybrid_State_Struct* hybrid;
   HWP_Type type;
 } Pref_StridePC;
 

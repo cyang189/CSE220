@@ -67,6 +67,161 @@
 
 stridepc_prefetchers stridepc_prefetche_array;
 
+/* Bounded online predictors. Addresses are cache-line addresses, not trace data. */
+#define HYBRID_PC_ENTRIES 512
+#define HYBRID_DELTA_ENTRIES 2048
+#define HYBRID_RECENT_ENTRIES 256
+
+typedef struct {
+  Addr pc;
+  Addr last_line;
+  int stride;
+  int previous_delta;
+  int older_delta;
+  unsigned char valid;
+  unsigned char confidence;
+  unsigned char history;
+} Hybrid_PC;
+
+typedef struct {
+  Addr pc;
+  int older;
+  int recent;
+  int prediction;
+  unsigned char confidence;
+  unsigned char valid;
+} Hybrid_Delta;
+
+typedef struct {
+  Addr line;
+  Counter event;
+  Flag valid;
+} Hybrid_Recent;
+
+struct Hybrid_State_Struct {
+  Hybrid_PC pc[HYBRID_PC_ENTRIES];
+  Hybrid_Delta* delta;
+  Hybrid_Recent recent[HYBRID_RECENT_ENTRIES];
+  Counter events;
+};
+
+static unsigned hybrid_hash(Addr pc, int older, int recent) {
+  return ((pc >> 2) ^ (pc >> 13) ^ ((unsigned)older * 2654435761u) ^
+          ((unsigned)recent * 2246822519u)) & (HYBRID_DELTA_ENTRIES - 1);
+}
+
+static Hybrid_Delta* hybrid_lookup(struct Hybrid_State_Struct* state, Addr pc, int older, int recent) {
+  Hybrid_Delta* entry = &state->delta[hybrid_hash(pc, older, recent)];
+  return entry->valid && entry->pc == pc && entry->older == older && entry->recent == recent ? entry : NULL;
+}
+
+static void hybrid_train(Pref_StridePC* predictor, uns8 proc_id, Addr address, Addr pc, Flag hit) {
+  struct Hybrid_State_Struct* state = predictor->hybrid;
+  if (!pc)
+    return;
+  Addr line = address >> LOG2(DCACHE_LINE_SIZE);
+  Hybrid_PC* entry = &state->pc[((pc >> 2) ^ (pc >> 11)) & (HYBRID_PC_ENTRIES - 1)];
+  state->events++;
+  if (!entry->valid || entry->pc != pc) {
+    if (hit)
+      return;
+    memset(entry, 0, sizeof(*entry));
+    entry->valid = TRUE;
+    entry->pc = pc;
+    entry->last_line = line;
+    return;
+  }
+  if (line == entry->last_line)
+    return;
+  /* Compare first, avoiding unsigned wrap and oversized signed conversions. */
+  Flag descending = line < entry->last_line;
+  Addr magnitude = descending ? entry->last_line - line : line - entry->last_line;
+  entry->last_line = line;
+  if (magnitude > 32767) {
+    entry->confidence = 0;
+    entry->history = 0;
+    return;
+  }
+  int delta = descending ? -(int)magnitude : (int)magnitude;
+  if (delta == entry->stride) {
+    if (entry->confidence < 3)
+      entry->confidence++;
+  } else if (entry->confidence) {
+    entry->confidence--;
+  } else {
+    entry->stride = delta;
+    entry->confidence = 1;
+  }
+  if (state->delta && entry->history >= 2) {
+    Hybrid_Delta* transition = &state->delta[hybrid_hash(pc, entry->older_delta, entry->previous_delta)];
+    if (!transition->valid || transition->pc != pc || transition->older != entry->older_delta ||
+        transition->recent != entry->previous_delta) {
+      transition->pc = pc;
+      transition->older = entry->older_delta;
+      transition->recent = entry->previous_delta;
+      transition->prediction = delta;
+      transition->confidence = 1;
+      transition->valid = TRUE;
+    } else if (transition->prediction == delta) {
+      if (transition->confidence < 3)
+        transition->confidence++;
+    } else if (transition->confidence) {
+      transition->confidence--;
+    } else {
+      transition->prediction = delta;
+      transition->confidence = 1;
+    }
+  }
+  entry->older_delta = entry->previous_delta;
+  entry->previous_delta = delta;
+  if (entry->history < 2)
+    entry->history++;
+
+  Addr predicted = line;
+  int older = entry->older_delta;
+  int recent = entry->previous_delta;
+  unsigned steps = PREF_STRIDEPC_STARTDIS + PREF_STRIDEPC_DEGREE - 1;
+  for (unsigned step = 0; step < steps; step++) {
+    int prediction = 0;
+    if (state->delta && entry->history >= 2) {
+      Hybrid_Delta* transition = hybrid_lookup(state, pc, older, recent);
+      if (transition && transition->confidence >= PREF_STRIDEPC_TRAINNUM)
+        prediction = transition->prediction;
+    }
+    if (!prediction && entry->confidence >= PREF_STRIDEPC_TRAINNUM)
+      prediction = entry->stride;
+    if (!prediction)
+      break;
+    Addr next;
+    if (prediction < 0) {
+      if (predicted < (Addr)(-prediction))
+        break;
+      next = predicted - (Addr)(-prediction);
+    } else {
+      next = predicted + (Addr)prediction;
+      if (next < predicted)
+        break;
+    }
+    if ((next >> (58 - LOG2(DCACHE_LINE_SIZE))) != proc_id)
+      break;
+    predicted = next;
+    older = recent;
+    recent = prediction;
+    if (step + 1 < PREF_STRIDEPC_STARTDIS || predicted == line)
+      continue;
+    Hybrid_Recent* filter = &state->recent[(predicted ^ (predicted >> 8)) & (HYBRID_RECENT_ENTRIES - 1)];
+    if (filter->valid && filter->line == predicted && state->events - filter->event < 32)
+      continue;
+    if (!pref_addto_dest_req_queue_set(proc_id, predictor->type, predicted, predictor->hwp_info->id,
+                                      step + 1, pc, 0, FALSE))
+      break;
+    filter->valid = TRUE;
+    filter->line = predicted;
+    filter->event = state->events;
+  }
+}
+
+
 void pref_stridepc_init(HWP* hwp) {
   if (!pref_hwp_enabled(hwp))
     return;
@@ -102,6 +257,18 @@ void init_stridepc(HWP* hwp, Pref_StridePC* stridepc_hwp_core) {
 
   for (proc_id = 0; proc_id < NUM_CORES; proc_id++) {
     stridepc_hwp_core[proc_id].hwp_info = hwp->hwp_info;
+    if (PREF_STRIDEPC_HYBRID) {
+      ASSERTM(proc_id, PREF_STRIDEPC_TRAINNUM >= 1 && PREF_STRIDEPC_TRAINNUM <= 3 &&
+              PREF_STRIDEPC_STARTDIS >= 1 && PREF_STRIDEPC_STARTDIS <= 8 &&
+              PREF_STRIDEPC_DEGREE >= 1 && PREF_STRIDEPC_DEGREE <= 4,
+              "Invalid hybrid predictor parameters\n");
+      stridepc_hwp_core[proc_id].hybrid =
+          (struct Hybrid_State_Struct*)calloc(1, sizeof(struct Hybrid_State_Struct));
+      if (stridepc_hwp_core == stridepc_prefetche_array.stridepc_hwp_core_umlc)
+        stridepc_hwp_core[proc_id].hybrid->delta =
+            (Hybrid_Delta*)calloc(HYBRID_DELTA_ENTRIES, sizeof(Hybrid_Delta));
+      continue;
+    }
     stridepc_hwp_core[proc_id].stride_table =
         (StridePC_Table_Entry*)calloc(PREF_STRIDEPC_TABLE_N, sizeof(StridePC_Table_Entry));
   }
@@ -132,6 +299,10 @@ void pref_stridepc_dl0_miss(Addr lineAddr, Addr loadPC) {
 }
 
 void pref_stridepc_train(Pref_StridePC* stridepc_hwp, uns8 proc_id, Addr lineAddr, Addr loadPC, Flag is_hit) {
+  if (PREF_STRIDEPC_HYBRID) {
+    hybrid_train(stridepc_hwp, proc_id, lineAddr, loadPC, is_hit);
+    return;
+  }
   int ii;
   int idx = -1;
 

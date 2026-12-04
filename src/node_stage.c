@@ -35,6 +35,8 @@
 #include "globals/global_defs.h"
 #include "globals/global_types.h"
 #include "globals/global_vars.h"
+#include "lab4_profile.h"
+#include "general.param.h"
 #include "globals/utils.h"
 
 #include "debug/debug.param.h"
@@ -487,6 +489,9 @@ void node_retire() {
     op_assert_cycles_set_at_retire(op);
     STAT_EVENT(op->proc_id, OP_WAIT_0 + MIN2(op_get_sched_cycle(op) - real_rdy_cycle, 31));
     STAT_EVENT(op->proc_id, OP_RETIRED);  // Counts all ops retired, not just those in primary thread
+    if (LAB4_PROFILE && op->proc_id == 0 && op->uop->mem_type == MEM_LD &&
+        (!FULL_WARMUP || warmup_dump_done[0]))
+      lab4_load(op->inst->addr, op->oracle_info.va);
 
     DEBUG(node->proc_id, "Retiring op_num:%s\n", unsstr64(op->op_num));
 

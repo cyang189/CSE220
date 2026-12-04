@@ -34,6 +34,8 @@
 #include "globals/global_defs.h"
 #include "globals/global_types.h"
 #include "globals/global_vars.h"
+#include "lab4_profile.h"
+#include "general.param.h"
 #include "globals/utils.h"
 
 #include "debug/debug.param.h"
@@ -697,6 +699,8 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         STAT_EVENT(op->proc_id, DCACHE_MISS);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ONPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_ONPATH);
+        if (LAB4_PROFILE && op->proc_id == 0 && (!FULL_WARMUP || warmup_dump_done[0]))
+          lab4_miss(op->inst->addr, 0);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD);
       } else {

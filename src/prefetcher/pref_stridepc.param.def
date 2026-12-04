@@ -61,3 +61,5 @@ DEF_PARAM(pref_stridepc_useloadaddr       , PREF_STRIDEPC_USELOADADDR     , Flag
 DEF_PARAM(pref_stridepc_trainnum          , PREF_STRIDEPC_TRAINNUM        , uns    , uns       , 2           ,      ) 
 
 DEF_PARAM(pref_stridepc_startdis          , PREF_STRIDEPC_STARTDIS        , uns    , uns       , 4           ,      ) 
+
+DEF_PARAM(pref_stridepc_hybrid, PREF_STRIDEPC_HYBRID, Flag, Flag, FALSE, )

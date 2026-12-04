@@ -39,6 +39,8 @@
 #include "globals/global_defs.h"
 #include "globals/global_types.h"
 #include "globals/global_vars.h"
+#include "lab4_profile.h"
+#include "general.param.h"
 #include "globals/utils.h"
 
 #include "debug/debug.param.h"
@@ -217,6 +219,7 @@ static inline void check_heartbeat(uns8 proc_id, Flag final) {
       period_last_inst_count[i] = inst_count_fetched[i];
       warmup_dump_done[i] = TRUE;
     }
+    if (LAB4_PROFILE) lab4_reset(inst_count[0], inst_count_fetched[0]);
     reset_h2p_stats();
     period_last_cycle_count = cycle_count;
   }
@@ -751,6 +754,8 @@ void full_sim() {
           print_eip_stats(proc_id);
         if (PERIODIC_DUMP == FALSE)
           dump_stats(proc_id, TRUE, global_stat_array[proc_id], NUM_GLOBAL_STATS);
+        if (LAB4_PROFILE && proc_id == 0)
+          lab4_finish(inst_count[0], inst_count_fetched[0]);
         sim_done[proc_id] = TRUE;
         any_sim_done = TRUE;
         check_heartbeat(proc_id, TRUE);

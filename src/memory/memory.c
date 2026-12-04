@@ -35,6 +35,8 @@
 #include "globals/global_defs.h"
 #include "globals/global_types.h"
 #include "globals/global_vars.h"
+#include "lab4_profile.h"
+#include "general.param.h"
 #include "globals/utils.h"
 
 #include "debug/debug.param.h"
@@ -1319,6 +1321,9 @@ static Flag mem_process_mlc_miss_access(Mem_Req* req, Addr* line_addr, MLC_Data*
       STAT_EVENT(req->proc_id, CORE_MLC_MISS);
       STAT_EVENT(req->proc_id, MLC_MISS_ONPATH + req->off_path);
     }
+    if (LAB4_PROFILE && req->proc_id == 0 && !req->off_path && req->type == MRT_DFETCH &&
+        (!FULL_WARMUP || warmup_dump_done[0]))
+      lab4_miss(req->loadPC, 1);
     STAT_EVENT(req->proc_id, MLC_MISS_ALL);
     STAT_EVENT(req->proc_id, MLC_MISS_ALL_ONPATH + req->off_path);
 

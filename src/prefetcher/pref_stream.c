@@ -191,7 +191,7 @@ void pref_stream_train(Pref_Stream* pref_stream, uns8 proc_id, Addr line_addr, A
   DEBUG(proc_id, "[DL0MISS:0x%s]ma:0x%7s mi:0x%7s\n", "L1", hexstr64(line_addr), hexstr64(line_index));
 
   if (!pref_stream_train_stream_filter(pref_stream, line_index)) {
-    if (PREF_THROTTLE_ON) {
+    if (PREF_THROTTLE_ON && !PREF_THROTTLEFB_ON) {
       pref_stream_throttle(pref_stream, proc_id);
 
       if (PREF_STREAM_ACCPERSTREAM)
@@ -593,7 +593,77 @@ void pref_stream_per_core_done(uns proc_id) {
   }
 }
 
+
+/* Lab 3: decouple lookahead distance from the number sent per training hit.
+ * Inputs are the stock controller's useful/unused/late/pollution measurements.
+ * The same ready flag delimits updates; no timing or future-access input is used.
+ * PREF_THROTTLEFB_ON=1, PREF_THROTTLE_ON=1 selects this policy. FB alone is stock.
+ */
+static void pref_stream_feedback_decoupled(Pref_Stream* stream, uns8 proc_id) {
+  extern HWP_Common pref;
+  if (!pref.cores[proc_id]->update_acc)
+    return;
+  pref.cores[proc_id]->update_acc = FALSE;
+  STAT_EVENT(proc_id, PREF_UPDATE_COUNT);
+
+  HWP_Info* info = stream->hwp_info;
+  Counter useful = PREF_UPDATE_INTERVAL ? info->useful_core[proc_id] : info->curr_useful_core[proc_id];
+  Counter unused = PREF_UPDATE_INTERVAL ? info->unused_core[proc_id] : info->curr_unused_core[proc_id];
+  Counter late = PREF_UPDATE_INTERVAL ? info->late_core[proc_id] : info->curr_late_core[proc_id];
+  if (useful + unused < 32)
+    return;
+
+  float accuracy = (float)useful / (float)(useful + unused);
+  float lateness = useful ? (float)late / (float)useful : 0.0f;
+  float pollution = pref_get_ul1pollution(proc_id);
+  uns cap = MIN2(PREF_MAX_DEGFB, 4);
+  uns target_index;
+  uns target_degree;
+  if (accuracy < PREF_ACC_THRESH_3) {
+    target_index = 0;
+    target_degree = 1;
+  } else if (accuracy < PREF_ACC_THRESH_2) {
+    target_index = lateness > PREF_TIMELY_THRESH ? 2 : 1;
+    target_degree = 1;
+  } else {
+    target_index = lateness > PREF_TIMELY_THRESH ? cap : 2;
+    target_degree = lateness > PREF_TIMELY_THRESH ? 4 : 2;
+  }
+  target_index = MIN2(target_index, cap);
+  target_degree = MIN2(target_degree, stream->num_tosend_vals[cap]);
+  Flag polluted = pollution > PREF_POLPF_THRESH && accuracy < PREF_ACC_THRESH_1;
+  if (polluted) {
+    target_index = target_index ? target_index - 1 : 0;
+    target_degree = MAX2(1, target_degree / 2);
+  }
+
+  /* Back off immediately. Growth requires two consecutive healthy windows,
+     then advances by one step per window, reducing oscillation and bursts. */
+  if (accuracy >= PREF_ACC_THRESH_2 && !polluted)
+    stream->feedback_good_windows = MIN2(stream->feedback_good_windows + 1, 2);
+  else
+    stream->feedback_good_windows = 0;
+  uns current_index = 0;
+  while (current_index < cap && stream->pref_degree_vals[current_index] < stream->distance)
+    current_index++;
+  if (target_index < current_index)
+    current_index = target_index;
+  else if (target_index > current_index && stream->feedback_good_windows >= 2)
+    current_index++;
+  stream->distance = stream->pref_degree_vals[current_index];
+  if (target_degree < stream->num_tosend)
+    stream->num_tosend = target_degree;
+  else if (target_degree > stream->num_tosend && stream->feedback_good_windows >= 2)
+    stream->num_tosend++;
+  info->dyn_degree_core[proc_id] = current_index;
+  STAT_EVENT(proc_id, PREF_DISTANCE_1 + current_index);
+}
+
 void pref_stream_throttle_fb(Pref_Stream* pref_stream, uns8 proc_id) {
+  if (PREF_THROTTLE_ON && !PREF_DHAL) {
+    pref_stream_feedback_decoupled(pref_stream, proc_id);
+    return;
+  }
   if (PREF_DHAL) {  // on pref_dhal, we update the dyn_degree based on sent pref
     pref_stream->distance = pref_stream->hwp_info->dyn_degree_core[proc_id];
   } else {
